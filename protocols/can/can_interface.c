@@ -11,7 +11,7 @@
 #include <linux/can.h>
 #include <linux/can/raw.h>
 #include <net/if.h>
-
+#include <sys/select.h>
 #include "can_interface.h"
 
 static int can_socket = -1;
@@ -100,7 +100,42 @@ int can_receive(CanFrame *frame)
 
     return 0;
 }
+int can_receive_timeout(CanFrame *frame, int timeout_ms)
+{
+    if (can_socket < 0 || frame == NULL || timeout_ms < 0)
+        return -1;
 
+    fd_set read_fds;
+    struct timeval timeout;
+
+    FD_ZERO(&read_fds);
+    FD_SET(can_socket, &read_fds);
+
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+
+    int result = select(can_socket + 1,
+                        &read_fds,
+                        NULL,
+                        NULL,
+                        &timeout);
+
+    if (result < 0)
+    {
+        if (errno == EINTR)
+            return 1;
+
+        perror("CAN select failed");
+        return -1;
+    }
+
+    /* No CAN frame received before timeout */
+    if (result == 0)
+        return 1;
+
+    /* A frame is available */
+    return can_receive(frame);
+}
 
 int can_transmit(const CanFrame *frame)
 {

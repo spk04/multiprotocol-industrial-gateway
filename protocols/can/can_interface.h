@@ -16,6 +16,7 @@ typedef struct
 int can_init(const char *interface_name);
 
 int can_receive(CanFrame *frame);
+int can_receive_timeout(CanFrame *frame, int timeout_ms);
 
 int can_transmit(const CanFrame *frame);
 

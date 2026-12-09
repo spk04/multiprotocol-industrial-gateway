@@ -2,204 +2,382 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <stdio.h>
-#include <stdlib.h>
-#include <errno.h>
-#include <signal.h>
 #include <stdint.h>
+#include <signal.h>
+#include <time.h>
 #include <string.h>
 
-#include <sys/select.h>
-#include <unistd.h>
+#include "gateway.h"
+#include "database.h"
+#include "event_dispatcher.h"
+#include "mapping_engine.h"
+#include "data_types.h"
 
-#include <modbus.h>
+#include "modbus_interface.h"
+#include "can_interface.h"
+#include "bacnet_interface.h"
+
+#define GATEWAY_POINT_ID       3001
+#define MODBUS_REGISTER_ADDR  0
+#define CAN_DESTINATION_ID    0x102
+#define BACNET_AV_INSTANCE    1
+
+#define MODBUS_POLL_INTERVAL_MS 500
+#define CAN_MOTOR_SOURCE_ID 0x101
 
 static volatile sig_atomic_t running = 1;
 
-static void stop_server(int signal_number)
+static int modbus_initialized = 0;
+static int can_initialized = 0;
+static int bacnet_initialized = 0;
+
+/* Stop gateway when Ctrl+C is pressed */
+static void signal_handler(int signal_number)
 {
     (void)signal_number;
     running = 0;
 }
 
+/* Get monotonic time in milliseconds */
+static uint64_t get_time_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+
+    return ((uint64_t)ts.tv_sec * 1000U) +
+           ((uint64_t)ts.tv_nsec / 1000000U);
+}
+
+/* Gateway event logger */
+static void gateway_event_logger(const GatewayEvent *event)
+{
+    if (event == NULL)
+        return;
+
+    printf("\n[GATEWAY EVENT]\n");
+    printf("Point ID: %u\n", event->point_id);
+    printf("Source Protocol: %d\n", event->source);
+
+    if (event->datatype == TYPE_FLOAT)
+        printf("Value: %.2f\n", event->value.f32);
+
+    printf("Sequence Number: %u\n", event->sequence_number);
+}
+
+/* Modbus transport handler */
+static int modbus_write_handler(
+    const GatewayEvent *event,
+    uint32_t destination_id)
+{
+    if (event == NULL || event->datatype != TYPE_FLOAT)
+        return -1;
+
+    float value = event->value.f32;
+
+    if (value < 0.0f || value > 65535.0f)
+    {
+        printf("[MODBUS] Value out of range!\n");
+        return -1;
+    }
+
+    uint16_t register_value = (uint16_t)value;
+
+    printf("\n[MODBUS TRANSPORT HANDLER]\n");
+    printf("Destination register: %u\n", destination_id);
+    printf("Value: %u\n", register_value);
+
+    return modbus_master_write_register(
+        destination_id,
+        register_value
+    );
+}
+
+/* CAN transport handler */
+static int can_write_handler(
+    const GatewayEvent *event,
+    uint32_t destination_id)
+{
+    if (event == NULL || event->datatype != TYPE_FLOAT)
+        return -1;
+
+    float value = event->value.f32;
+
+    if (value < 0.0f || value > 65535.0f)
+    {
+        printf("[CAN] Value out of range!\n");
+        return -1;
+    }
+
+    uint16_t can_value = (uint16_t)value;
+
+    CanFrame frame;
+    memset(&frame, 0, sizeof(frame));
+
+    frame.id = destination_id;
+    frame.dlc = 2;
+    frame.is_extended = 0;
+
+    frame.data[0] = (uint8_t)(can_value & 0xFF);
+    frame.data[1] = (uint8_t)(can_value >> 8);
+
+    printf("\n[CAN TRANSPORT HANDLER]\n");
+    printf("CAN ID: 0x%X\n", destination_id);
+    printf("Value: %u\n", can_value);
+
+    return can_transmit(&frame);
+}
+
+/* BACnet transport handler */
+static int bacnet_write_handler(
+    const GatewayEvent *event,
+    uint32_t destination_id)
+{
+    if (event == NULL || event->datatype != TYPE_FLOAT)
+        return -1;
+
+    printf("\n[BACNET TRANSPORT HANDLER]\n");
+    printf("Analog Value Instance: %u\n", destination_id);
+    printf("Value: %.2f\n", event->value.f32);
+
+    int result = bacnet_server_set_value(
+    destination_id,
+    event->value.f32
+);
+
+if (result == 0)
+    printf("[BACNET] Present_Value update SUCCESS\n");
+else
+    printf("[BACNET] Present_Value update FAILED\n");
+
+return result;
+}
+
+/* Register common gateway point */
+static int register_gateway_point(void)
+{
+    DataPoint point;
+    memset(&point, 0, sizeof(point));
+
+    point.point_id = GATEWAY_POINT_ID;
+    point.datatype = TYPE_FLOAT;
+    point.value.f32 = 0.0f;
+    point.value_length = sizeof(float);
+    point.quality = QUALITY_GOOD;
+    point.source = SOURCE_BACNET;
+
+    if (register_data_point(&point) != 0)
+    {
+        printf("Gateway point registration failed!\n");
+        return -1;
+    }
+
+    printf("Gateway Point %u registered\n", GATEWAY_POINT_ID);
+
+    return 0;
+}
+
 int main(void)
 {
-    modbus_t *ctx = NULL;
-    modbus_mapping_t *mapping = NULL;
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
 
-    uint8_t query[MODBUS_RTU_MAX_ADU_LENGTH];
+    printf("Starting Industrial Gateway\n");
 
-    signal(SIGINT, stop_server);
-    signal(SIGTERM, stop_server);
+    /* Initialize gateway core */
+    if (gateway_init() != 0)
+        goto cleanup;
 
-    ctx = modbus_new_rtu(
-        "/tmp/ttyV1",
-        9600,
-        'N',
-        8,
-        1
-    );
+    /* Initialize mapping engine */
+    if (mapping_engine_init() != 0)
+        goto cleanup;
 
-    if (ctx == NULL)
+    /* Register common data point */
+    if (register_gateway_point() != 0)
+        goto cleanup;
+
+    /* Subscribe event logger */
+    if (event_subscribe(gateway_event_logger) != 0)
+        goto cleanup;
+
+    /* Initialize Modbus master */
+    if (modbus_master_init("/tmp/ttyV0", 9600, 1) != 0)
     {
-        fprintf(stderr, "Modbus context creation failed\n");
-        return 1;
+        printf("Modbus master initialization failed!\n");
+        goto cleanup;
     }
 
-    if (modbus_set_slave(ctx, 1) == -1)
+    modbus_initialized = 1;
+
+    /* Initialize CAN */
+    if (can_init("vcan0") != 0)
     {
-        fprintf(stderr, "Slave configuration failed: %s\n",
-                modbus_strerror(errno));
-        modbus_free(ctx);
-        return 1;
+        printf("CAN initialization failed!\n");
+        goto cleanup;
     }
 
-    /* Create 10 holding registers */
-    mapping = modbus_mapping_new(0, 0, 10, 0);
+    can_initialized = 1;
 
-    if (mapping == NULL)
+    /* Register protocol transport handlers */
+    if (mapping_register_transport(
+            SOURCE_MODBUS, modbus_write_handler) != 0)
+        goto cleanup;
+
+    if (mapping_register_transport(
+            SOURCE_CAN, can_write_handler) != 0)
+        goto cleanup;
+
+    if (mapping_register_transport(
+            SOURCE_BACNET, bacnet_write_handler) != 0)
+        goto cleanup;
+
+    /* Configure gateway mappings */
+    if (mapping_add(
+            GATEWAY_POINT_ID,
+            SOURCE_MODBUS,
+            MODBUS_REGISTER_ADDR) != 0)
+        goto cleanup;
+
+    if (mapping_add(
+            GATEWAY_POINT_ID,
+            SOURCE_CAN,
+            CAN_DESTINATION_ID) != 0)
+        goto cleanup;
+
+    if (mapping_add(
+            GATEWAY_POINT_ID,
+            SOURCE_BACNET,
+            BACNET_AV_INSTANCE) != 0)
+        goto cleanup;
+
+    /* Initialize BACnet server */
+    if (bacnet_server_init() != 0)
     {
-        fprintf(stderr, "Modbus mapping allocation failed\n");
-        modbus_free(ctx);
-        return 1;
+        printf("BACnet server initialization failed!\n");
+        goto cleanup;
     }
 
-    mapping->tab_registers[0] = 2000;
+    bacnet_initialized = 1;
 
-    printf("Initial holding register 40001 value: %u\n",
-           mapping->tab_registers[0]);
+    printf("\n====================================\n");
+    printf("Industrial Gateway Running\n");
+    printf("Modbus <-> CAN <-> BACnet\n");
+    printf("Gateway Point: %u\n", GATEWAY_POINT_ID);
+    printf("====================================\n");
 
-    if (modbus_connect(ctx) == -1)
-    {
-        fprintf(stderr, "Modbus connection failed: %s\n",
-                modbus_strerror(errno));
-
-        modbus_mapping_free(mapping);
-        modbus_free(ctx);
-        return 1;
-    }
-
-    printf("\nModbus RTU Slave Started\n");
-    printf("Serial port: /tmp/ttyV1\n");
-    printf("Baud rate: 9600\n");
-    printf("Slave ID: 1\n");
-    printf("Holding register 40001 is address 0\n");
-    printf("\nType a number and press Enter to change register 40001.\n");
-    printf("Example: 2500\n\n");
-
-    int serial_fd = modbus_get_socket(ctx);
+    /*
+     * Poll Modbus holding register 40001.
+     * Publish an event whenever its value changes.
+     */
+    uint64_t last_poll_time = 0;
+    uint16_t last_modbus_value = 0;
+    int first_read = 1;
 
     while (running)
     {
-        fd_set read_fds;
+        /* Process BACnet requests */
+        bacnet_server_task();
+        /* Check for incoming CAN frames without blocking */
+CanFrame can_frame;
 
-        FD_ZERO(&read_fds);
+int can_result = can_receive_timeout(&can_frame, 10);
 
-        FD_SET(serial_fd, &read_fds);
-        FD_SET(STDIN_FILENO, &read_fds);
+if (can_result == 0)
+{
+    printf("\n[CAN INPUT]\n");
+    printf("CAN ID: 0x%X\n", can_frame.id);
+    printf("DLC: %u\n", can_frame.dlc);
 
-        int max_fd = serial_fd > STDIN_FILENO
-                         ? serial_fd
-                         : STDIN_FILENO;
+    if (can_frame.id == CAN_MOTOR_SOURCE_ID &&
+        can_frame.dlc >= 2)
+    {
+        uint16_t received_value =
+            (uint16_t)can_frame.data[0] |
+            ((uint16_t)can_frame.data[1] << 8);
 
-        struct timeval timeout = {
-            .tv_sec = 0,
-            .tv_usec = 100000
-        };
+        PointValue new_value;
+        memset(&new_value, 0, sizeof(new_value));
 
-        int ready = select(
-            max_fd + 1,
-            &read_fds,
-            NULL,
-            NULL,
-            &timeout
-        );
+        new_value.f32 = (float)received_value;
 
-        if (ready < 0)
+        printf("[CAN INPUT] Received value: %u\n",
+               received_value);
+
+        if (gateway_update_point(
+                GATEWAY_POINT_ID,
+                &new_value,
+                SOURCE_CAN) != 0)
         {
-            if (errno == EINTR)
-                continue;
-
-            perror("select");
-            break;
-        }
-
-        /* Handle keyboard input */
-        if (ready > 0 && FD_ISSET(STDIN_FILENO, &read_fds))
-        {
-            char input[64];
-
-            if (fgets(input, sizeof(input), stdin) != NULL)
-            {
-                char *end;
-                errno = 0;
-
-                unsigned long value = strtoul(
-                    input,
-                    &end,
-                    10
-                );
-
-                while (*end == ' ' || *end == '\t' ||
-                       *end == '\n' || *end == '\r')
-                {
-                    end++;
-                }
-
-                if (errno != 0 ||
-                    end == input ||
-                    *end != '\0' ||
-                    value > 65535)
-                {
-                    printf("Invalid value. Enter 0 to 65535.\n");
-                }
-                else
-                {
-                    mapping->tab_registers[0] = (uint16_t)value;
-
-                    printf("[SLAVE] Register 40001 updated to %u\n",
-                           mapping->tab_registers[0]);
-                }
-            }
-        }
-
-        /* Handle Modbus master requests */
-        if (ready > 0 && FD_ISSET(serial_fd, &read_fds))
-        {
-            int received = modbus_receive(ctx, query);
-
-            if (received > 0)
-            {
-                printf("\n[MODBUS SLAVE] Request received\n");
-
-                if (modbus_reply(
-                        ctx,
-                        query,
-                        received,
-                        mapping) == -1)
-                {
-                    fprintf(stderr, "Modbus reply failed: %s\n",
-                            modbus_strerror(errno));
-                }
-                else
-                {
-                    printf("[MODBUS SLAVE] Request processed\n");
-                    printf("Holding register 40001 value: %u\n",
-                           mapping->tab_registers[0]);
-                }
-            }
-            else if (received == -1 && running)
-            {
-                fprintf(stderr, "Modbus receive error: %s\n",
-                        modbus_strerror(errno));
-            }
+            printf("[CAN INPUT] Gateway update failed!\n");
         }
     }
+}
+else if (can_result < 0)
+{
+    printf("[CAN INPUT] Reception error!\n");
+}
 
-    printf("\nStopping Modbus slave...\n");
+        uint64_t current_time = get_time_ms();
 
-    modbus_close(ctx);
-    modbus_mapping_free(mapping);
-    modbus_free(ctx);
+        if (current_time - last_poll_time >=
+            MODBUS_POLL_INTERVAL_MS)
+        {
+            last_poll_time = current_time;
+
+            uint16_t current_value = 0;
+
+            if (modbus_master_read_register(
+                    MODBUS_REGISTER_ADDR,
+                    &current_value) == 0)
+            {
+                if (first_read ||
+                    current_value != last_modbus_value)
+                {
+                    printf("[DEBUG] Current=%u, Last=%u, First=%d\n",
+       current_value, last_modbus_value, first_read);
+                    PointValue new_value;
+                    memset(&new_value, 0, sizeof(new_value));
+
+                    new_value.f32 = (float)current_value;
+
+                    printf("\n[MODBUS INPUT]\n");
+                    printf("Register 40001: %u\n",
+                           current_value);
+
+                    if (gateway_update_point(
+                            GATEWAY_POINT_ID,
+                            &new_value,
+                            SOURCE_MODBUS) == 0)
+                    {
+                        last_modbus_value = current_value;
+                        first_read = 0;
+                    }
+                }
+            }
+        }
+
+        struct timespec delay = {
+            .tv_sec = 0,
+            .tv_nsec = 10000000L
+        };
+
+        nanosleep(&delay, NULL);
+    }
+
+cleanup:
+
+    printf("\nStopping Industrial Gateway...\n");
+
+    if (bacnet_initialized)
+        bacnet_server_close();
+
+    if (can_initialized)
+        can_close();
+
+    if (modbus_initialized)
+        modbus_master_close();
+
+    printf("Gateway stopped.\n");
 
     return 0;
 }
